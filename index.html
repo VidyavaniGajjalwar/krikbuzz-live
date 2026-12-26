@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Krikbuzz Live</title>
+<style>
+  body { margin: 0 auto; max-width: 480px; padding: 12px; font-family: system-ui, sans-serif; background: #eef4ee; color: #122418; }
+  header { background: #14532d; color: #fff; padding: 16px; border-radius: 12px; }
+  #score { font-size: 56px; display: block; }
+  h2 { font-size: 16px; margin: 20px 0 8px; }
+  button { font-size: 18px; padding: 10px 14px; margin: 0 4px 4px 0; }
+  input { font-size: 16px; padding: 10px; width: 65%; }
+  p, li { margin: 4px 0; overflow-wrap: anywhere; }
+</style>
+
+<header>
+  <div>Krikbuzz Live <span id="net">connecting…</span></div>
+  <b id="score">0/0</b>
+  <span id="overs"></span>
+</header>
+<h2>Predict the next ball</h2>
+<div id="picks"></div>
+<p id="mine"></p>
+<h2>Ball by ball</h2>
+<div id="feed"></div>
+<h2>Leaderboard</h2>
+<ol id="board"></ol>
+<h2>Fan chat</h2>
+<ul id="chat"></ul>
+<input id="msg" maxlength="200" placeholder="Say something">
+<button id="sendBtn">Send</button>
+
+<script>
+const $ = id => document.getElementById(id);
+const balls = new Map();   // seq -> ball, so a repeated ball does no harm
+let last = 0, ws;
+let name = localStorage.getItem("name");
+if (!name) {
+  name = (prompt("Your name?") || "Fan") + "-" + Math.floor(Math.random() * 1000);
+  localStorage.setItem("name", name);
+}
+
+function add(parent, tag, text) {
+  const el = document.createElement(tag);
+  el.textContent = text;    // textContent, so chat cannot inject HTML
+  parent.append(el);
+}
+const addChat = c => add($("chat"), "li", `${c.name}: ${c.text}`);
+
+function render() {
+  const list = [...balls.values()].sort((a, b) => b.seq - a.seq);
+  if (!list.length) return;
+  const b = list[0];
+  last = b.seq;
+  $("score").textContent = `${b.runs}/${b.wickets}`;
+  $("overs").textContent = `${Math.floor(b.balls / 6)}.${b.balls % 6} overs`;
+  $("feed").replaceChildren();
+  list.slice(0, 12).forEach(x =>
+    add($("feed"), "p", `${x.over}: ${x.result === "W" ? "WICKET!" : x.result + " run(s)"}`));
+}
+
+function connect() {
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${scheme}://${location.host}/ws/demo?last=${last}`);
+  ws.onopen = () => $("net").textContent = "● live";
+  ws.onclose = () => {
+    $("net").textContent = "reconnecting…";
+    setTimeout(connect, 1000);
+  };
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.chats) { $("chat").replaceChildren(); m.chats.forEach(addChat); }
+    if (m.chat) addChat(m.chat);
+    if (m.leaders) {
+      $("board").replaceChildren();
+      m.leaders.forEach(([n, p]) => add($("board"), "li", `${n}: ${p}`));
+    }
+    const fresh = m.balls || (m.ball ? [m.ball] : []);
+    if (fresh.length) {
+      fresh.forEach(b => balls.set(b.seq, b));
+      while (balls.size > 50) balls.delete(balls.keys().next().value);
+      $("mine").textContent = "";
+      render();
+    }
+  };
+}
+
+function send(data) {
+  if (ws.readyState !== 1) return false;
+  ws.send(JSON.stringify({ ...data, name }));
+  return true;
+}
+
+["0", "1", "2", "4", "6", "W"].forEach(pick => {
+  const btn = document.createElement("button");
+  btn.textContent = pick;
+  btn.onclick = () => {
+    if (!$("mine").textContent && send({ type: "guess", pick, for: last + 1 }))
+      $("mine").textContent = "Your pick: " + pick;
+  };
+  $("picks").append(btn);
+});
+
+$("sendBtn").onclick = () => {
+  if (send({ type: "chat", text: $("msg").value })) $("msg").value = "";
+};
+
+connect();
+</script>
+</html>

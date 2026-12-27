@@ -18,9 +18,19 @@
   <b id="score">0/0</b>
   <span id="overs"></span>
 </header>
+<p id="who"></p>
+<div id="auth">
+  <input id="user" placeholder="Name (3+ letters)">
+  <input id="pass" type="password" placeholder="Password (6+)">
+  <button id="signupBtn">Sign up</button> <button id="loginBtn">Log in</button>
+</div>
 <h2>Predict the next ball</h2>
 <div id="picks"></div>
 <p id="mine"></p>
+<h2>Ask the match</h2>
+<input id="q" maxlength="200" placeholder="How many wickets fell?">
+<button id="askBtn">Ask</button>
+<p id="answer"></p>
 <h2>Ball by ball</h2>
 <div id="feed"></div>
 <h2>Leaderboard</h2>
@@ -34,11 +44,7 @@
 const $ = id => document.getElementById(id);
 const balls = new Map();   // seq -> ball, so a repeated ball does no harm
 let last = 0, ws;
-let name = localStorage.getItem("name");
-if (!name) {
-  name = (prompt("Your name?") || "Fan") + "-" + Math.floor(Math.random() * 1000);
-  localStorage.setItem("name", name);
-}
+let token = localStorage.getItem("token");
 
 function add(parent, tag, text) {
   const el = document.createElement(tag);
@@ -56,7 +62,7 @@ function render() {
   $("overs").textContent = `${Math.floor(b.balls / 6)}.${b.balls % 6} overs`;
   $("feed").replaceChildren();
   list.slice(0, 12).forEach(x =>
-    add($("feed"), "p", `${x.over}: ${x.result === "W" ? "WICKET!" : x.result + " run(s)"}`));
+    add($("feed"), "p", `${x.over}: ${x.text || x.result}`));
 }
 
 function connect() {
@@ -69,6 +75,9 @@ function connect() {
   };
   ws.onmessage = e => {
     const m = JSON.parse(e.data);
+    if (m.comment && balls.has(m.comment.seq)) { balls.get(m.comment.seq).text = m.comment.text; render(); }
+    if (m.notice) alert(m.notice);
+    if (m.logout) { token = null; localStorage.removeItem("token"); showUser(); }
     if (m.chats) { $("chat").replaceChildren(); m.chats.forEach(addChat); }
     if (m.chat) addChat(m.chat);
     if (m.leaders) {
@@ -86,8 +95,9 @@ function connect() {
 }
 
 function send(data) {
+  if (!token) { alert("Please log in first"); return false; }
   if (ws.readyState !== 1) return false;
-  ws.send(JSON.stringify({ ...data, name }));
+  ws.send(JSON.stringify({ ...data, token }));
   return true;
 }
 
@@ -105,6 +115,32 @@ $("sendBtn").onclick = () => {
   if (send({ type: "chat", text: $("msg").value })) $("msg").value = "";
 };
 
+$("askBtn").onclick = async () => {
+  $("answer").textContent = "Thinking…";
+  try {
+    const r = await fetch("/ask", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question: $("q").value }) });
+    $("answer").textContent = r.ok ? (await r.json()).answer : "Type a question first.";
+  } catch { $("answer").textContent = "Network error, try again."; }
+};
+
+function showUser() {
+  $("auth").hidden = !!token;
+  $("who").textContent = token ? "Logged in as " + localStorage.getItem("name") : "Log in to predict and chat";
+}
+async function enter(path) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: $("user").value.trim(), password: $("pass").value }) });
+  const d = await r.json();
+  if (!r.ok) return alert(r.status === 422 ? "Name: 3+ letters or numbers. Password: 6+." : d.detail);
+  token = d.token;
+  localStorage.setItem("token", token);
+  localStorage.setItem("name", d.name);
+  showUser();
+}
+$("signupBtn").onclick = () => enter("/signup");
+$("loginBtn").onclick = () => enter("/login");
+showUser();
 connect();
 </script>
 </html>

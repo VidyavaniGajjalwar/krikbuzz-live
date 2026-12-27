@@ -5,17 +5,24 @@ from contextlib import asynccontextmanager
 import asyncpg
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+import ai, auth
 
 clients = set()              # connected fans
 balls = deque(maxlen=300)    # recent balls, used for catch-up
 chats = deque(maxlen=50)
-points = {}                  # name -> points
+tasks = set()                # background database writes
 guesses = {}                 # name -> pick for the NEXT ball
 seq = int(time.time())       # ball number, keeps increasing even after restart
 score = {"runs": 0, "wickets": 0, "balls": 0}
 pool = None                  # database connection pool
 OUTCOMES = ["0", "1", "2", "4", "6", "W"]
 WEIGHTS = [32, 36, 10, 12, 5, 5]
+TEXT = {"0": "Dot ball.", "1": "Single taken.", "2": "Two runs.",
+        "4": "FOUR! To the boundary.", "6": "SIX! Out of the park.", "W": "WICKET! Big blow."}
+last_ai = 0                  # when AI commentary was last requested
+ai_task = None
 
 
 async def save(kind, data):
@@ -41,7 +48,8 @@ async def broadcast(msg):
 
 
 def leaders():
-    return sorted(points.items(), key=lambda p: -p[1])[:10]
+    scores = [(n, u["points"]) for n, u in auth.users.items() if u["points"]]
+    return sorted(scores, key=lambda p: -p[1])[:10]
 
 
 def next_ball():
@@ -56,20 +64,51 @@ def next_ball():
     else:
         score["runs"] += int(result)
     over, ball = divmod(score["balls"] - 1, 6)
-    return {"seq": seq, "over": f"{over}.{ball + 1}", "result": result, **score}
+    return {"seq": seq, "over": f"{over}.{ball + 1}", "result": result, "text": TEXT[result], **score}
+
+
+def background(job):
+    """Run a slow job without delaying the next ball."""
+    task = asyncio.create_task(job)
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
+async def store(b, results):
+    await save("ball", b)
+    if pool and results:
+        try:
+            await pool.executemany("insert into predictions values($1,$2,$3,$4) on conflict do nothing", results)
+            for name, _, _, correct in results:
+                if correct:
+                    await auth.save(name)
+        except Exception as e:
+            print("db error:", e)
+
+
+async def add_commentary(b):
+    text = await ai.commentary(b)
+    if text:
+        b["text"] = text
+        await broadcast({"comment": {"seq": b["seq"], "text": text}})
 
 
 async def simulator():
+    global last_ai, ai_task
     while True:
         await asyncio.sleep(2.5)
         b = next_ball()
-        for name, pick in guesses.items():
-            if pick == b["result"]:
-                points[name] = points.get(name, 0) + 10
+        results = [(name, b["seq"], pick, pick == b["result"]) for name, pick in guesses.items()]
         guesses.clear()
+        for name, _, _, correct in results:
+            if correct:
+                auth.users[name]["points"] += 10
         balls.append(b)
         await broadcast({"type": "ball", "ball": b, "leaders": leaders()})
-        await save("ball", b)
+        if clients and b["result"] in ("6", "W") and time.time() - last_ai > 60:
+            last_ai = time.time()
+            ai_task = asyncio.create_task(add_commentary(b))    # never delays the next ball
+        background(store(b, results))
 
 
 @asynccontextmanager
@@ -80,6 +119,9 @@ async def lifespan(app):
         pool = await asyncpg.create_pool(url, statement_cache_size=0)
         await pool.execute("create table if not exists events(id bigserial primary key, kind text, data jsonb)")
         await pool.execute("alter table events enable row level security")
+        await pool.execute("create table if not exists predictions(name text, ball bigint, pick text, correct boolean, primary key(name, ball))")
+        await pool.execute("alter table predictions enable row level security")
+        await auth.load(pool)
         for kind, target in (("ball", balls), ("chat", chats)):    # restore after restart
             rows = await pool.fetch("select data from events where kind=$1 order by id desc limit $2", kind, target.maxlen)
             target.extend(json.loads(r["data"]) for r in reversed(rows))
@@ -92,6 +134,7 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan)
+app.include_router(auth.router)    # /signup and /login
 
 
 @app.get("/")
@@ -102,6 +145,15 @@ def home():
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health():
     return {"ok": True, "seq": seq, "fans": len(clients)}
+
+
+class Question(BaseModel):
+    question: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/ask")
+async def ask(q: Question):
+    return {"answer": await ai.ask(q.question, score, list(balls)[-30:])}
 
 
 @app.websocket("/ws/demo")
@@ -115,9 +167,15 @@ async def demo(ws: WebSocket, last: int = 0):
         clients.add(ws)    # no await since the last check, so no ball is lost
         while True:
             m = await ws.receive_json()
-            name = str(m.get("name", ""))[:20] or "Fan"
+            name = auth.tokens.get(str(m.get("token")))    # server decides who you are
+            if not name:
+                await ws.send_json({"notice": "Please log in", "logout": True})
+                continue
             if m.get("type") == "chat" and str(m.get("text", "")).strip():
                 chat = {"name": name, "text": str(m["text"])[:200]}
+                if not await ai.is_allowed(chat["text"]):
+                    await ws.send_json({"notice": "Message blocked by moderator"})
+                    continue
                 chats.append(chat)
                 await broadcast({"chat": chat})
                 await save("chat", chat)

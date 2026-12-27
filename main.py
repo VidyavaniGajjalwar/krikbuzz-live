@@ -116,7 +116,7 @@ async def lifespan(app):
     global pool, seq
     url = os.getenv("DATABASE_URL")
     if url:
-        pool = await asyncpg.create_pool(url, statement_cache_size=0)
+        pool = await asyncpg.create_pool(url, statement_cache_size=0, min_size=1, max_size=4)
         await pool.execute("create table if not exists events(id bigserial primary key, kind text, data jsonb)")
         await pool.execute("alter table events enable row level security")
         await pool.execute("create table if not exists predictions(name text, ball bigint, pick text, correct boolean, primary key(name, ball))")
